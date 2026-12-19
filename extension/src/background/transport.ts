@@ -5,7 +5,7 @@ import { recoverPendingRequestsAfterNativeDisconnect } from "./pending-request-r
 import { INITIAL_RECONNECT_DELAY_MS, delayWithJitter, nextReconnectDelay } from "./reconnect-lifecycle"
 import { clearContextConflictBadge, registrationControlType, setContextConflictBadge } from "./context-registration"
 import { SafariNativeRelayClient, type SafariNativeRelayRuntime } from "./safari-native-relay"
-import { adoptWsPort, onWsPortChange, restoreWsPort, wsEndpoint } from "./ws-endpoint"
+import { adoptWsPort, onWsPortChange, pendingWsPortRestore, restoreWsPort, wsEndpoint } from "./ws-endpoint"
 
 type ActiveTransport = "none" | "native" | "websocket" | "safari-native"
 export type HostDeliveryResult = "sent" | "queued" | "failed"
@@ -41,7 +41,9 @@ let lastNativeActivityAt = 0
 // moves the WebSocket lane there; the socket dialed on the default port is
 // closed so the reconnect lands on this user's daemon.
 onWsPortChange(() => { if (wsChannel) closeWsForReconnect(wsChannel) })
-restoreWsPort()
+void restoreWsPort()
+// The saved-port restore a WebSocket dial is waiting on (see connectWsChannel).
+let wsDialWaitingOn: Promise<void> | null = null
 let configuredContextId: string | null = null
 let forceWebSocketTransport = false
 let WebSocketImpl = globalThis.WebSocket
@@ -90,6 +92,7 @@ export function resetTransportForTesting(): void {
   wsReconnectTimer = null
   if (nativeReconnectTimer) clearTimeout(nativeReconnectTimer)
   nativeReconnectTimer = null
+  wsDialWaitingOn = null
   wsReady = false
   wsKeepalive = wsStateOnOpen()
   wsReconnectDelay = INITIAL_RECONNECT_DELAY_MS
@@ -658,6 +661,21 @@ export function connectWsChannel(): void {
     return
   }
   if (wsChannel && (wsChannel.readyState === WebSocketImpl.OPEN || wsChannel.readyState === WebSocketImpl.CONNECTING)) return
+  // A worker start reads this user's saved port back asynchronously. A dial
+  // made before it lands goes to the primary account's port, which every other
+  // account refuses, so the dial waits for the restore.
+  const restoring = pendingWsPortRestore()
+  if (restoring) {
+    if (wsDialWaitingOn !== restoring) {
+      wsDialWaitingOn = restoring
+      void restoring.then(() => {
+        if (wsDialWaitingOn !== restoring) return
+        wsDialWaitingOn = null
+        connectWsChannel()
+      })
+    }
+    return
+  }
   try {
     const ws = new WebSocketImpl(wsEndpoint())
     wsChannel = ws

@@ -68,6 +68,8 @@ function installFakeChrome(): void {
 afterEach(async () => {
   const { resetTransportForTesting } = await import("../extension/src/background/transport")
   resetTransportForTesting()
+  const endpoint = await import("../extension/src/background/ws-endpoint")
+  endpoint.resetWsEndpointForTesting?.()
   if (hadOriginalChrome) {
     ;(globalThis as { chrome?: unknown }).chrome = originalChrome
   } else {
@@ -103,6 +105,44 @@ describe("extension websocket lifecycle", () => {
     expect(FakeWebSocket.instances[0].sent).toEqual([
       JSON.stringify({ type: "extension", contextId: "safari" }),
     ])
+  })
+
+  test("a worker start with a saved port dials it first, never the primary account's default", async () => {
+    installFakeChrome()
+    const c = (globalThis as { chrome: Record<string, any> }).chrome
+    c.storage.session = { get: async () => ({ wsPort: 19224 }), set: async () => {} }
+
+    const { configureTransport, connectWsChannel } = await import("../extension/src/background/transport")
+    const { restoreWsPort } = await import("../extension/src/background/ws-endpoint")
+    configureTransport({ contextId: "main", forceWebSocket: true, webSocketImpl: FakeWebSocket as unknown as typeof WebSocket })
+
+    // What a service-worker start does: the saved port is read back while
+    // background.ts asks for the WebSocket lane in the same tick.
+    const restored = restoreWsPort()
+    connectWsChannel()
+    connectWsChannel()
+    expect(FakeWebSocket.instances).toHaveLength(0)
+
+    await restored
+    await Promise.resolve()
+    expect(FakeWebSocket.instances.map((ws) => ws.url)).toEqual(["ws://127.0.0.1:19224"])
+  })
+
+  test("a dial left waiting by a reset transport never fires", async () => {
+    installFakeChrome()
+    const c = (globalThis as { chrome: Record<string, any> }).chrome
+    c.storage.session = { get: async () => ({ wsPort: 19224 }), set: async () => {} }
+
+    const { configureTransport, connectWsChannel, resetTransportForTesting } = await import("../extension/src/background/transport")
+    const { restoreWsPort } = await import("../extension/src/background/ws-endpoint")
+    configureTransport({ contextId: "main", forceWebSocket: true, webSocketImpl: FakeWebSocket as unknown as typeof WebSocket })
+
+    const restored = restoreWsPort()
+    connectWsChannel()
+    resetTransportForTesting()
+    await restored
+    await Promise.resolve()
+    expect(FakeWebSocket.instances).toHaveLength(0)
   })
 
   test("registration carries version, extension id, and install type when the host exposes them", async () => {
